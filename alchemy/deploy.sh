@@ -1,26 +1,4 @@
 #!/usr/bin/env bash
-# Plan or deploy the pg-backup stack. Run from omarchy only (for now): it
-# reaches hetzner-manager and hetzner-worker-prod over ssh.
-#
-# Alchemy keeps local state in <cwd>/.alchemy/state and stores Redacted values
-# there in plain text. localState() takes no path in beta.87, so
-# ./.alchemy/state is a symlink to ~/.local/share/alchemy/state (mode 0700),
-# outside the repo. That root is shared with other stacks; Alchemy files
-# state under <stack>/<stage>/, so stack names must differ.
-#
-#   ./deploy.sh plan
-#   ./deploy.sh deploy [--yes]
-#   ./deploy.sh drift  [--yes]
-#
-# Extra args go to alchemy after `--stage prod`. Agents (pi on PATH, CI,
-# non-TTY) get no approval prompt, so they pass --yes, and only after a human
-# said yes to that exact deploy. --stage and --profile are refused: the stage is
-# always prod, and the profile comes from ALCHEMY_PROFILE so the Infisical URL
-# check below reads the same profile Alchemy uses.
-#
-# Secrets come from the self-hosted Infisical (project pg-backup, env prod).
-# Auth: an Alchemy profile with an Infisical machine identity
-# (`bunx alchemy profile edit --add Infisical`), or INFISICAL_TOKEN.
 set -Eeuo pipefail
 cd "$(dirname "$0")"
 
@@ -39,28 +17,13 @@ for arg in "$@"; do
   esac
 done
 
-state_root="${HOME}/.local/share/alchemy/state"
-install -d -m 0700 "$state_root"
-chmod 0700 "$state_root"
-mkdir -p .alchemy
-if [ -L .alchemy/state ]; then
-  target="$(readlink .alchemy/state)"
-  if [ "$target" != "$state_root" ]; then
-    echo "refusing: .alchemy/state points to $target, expected $state_root" >&2
-    exit 1
-  fi
-elif [ -e .alchemy/state ]; then
-  echo "refusing: .alchemy/state is not a symlink; move its contents to $state_root and remove it" >&2
-  exit 1
-else
-  ln -s "$state_root" .alchemy/state
+# Without CLOUDFLARE_ACCOUNT_ID, Alchemy ignores CLOUDFLARE_API_TOKEN and silently uses the profile login.
+if [ -n "${CLOUDFLARE_API_TOKEN:-}" ] && [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+  echo "refusing: CLOUDFLARE_API_TOKEN is set but CLOUDFLARE_ACCOUNT_ID is not" >&2
+  exit 2
 fi
 
-# Infisical must be the self-hosted instance, never Infisical Cloud.
-# INFISICAL_API_URL only applies to env auth (INFISICAL_TOKEN or
-# INFISICAL_IDENTITY_ID), which wins over a stored profile. A stored profile
-# uses its own apiBaseUrl and defaults to Infisical Cloud when unset
-# (@alchemy.run/infisical AuthProvider.ts: readEnvironment vs details/resolve).
+# Env auth uses INFISICAL_API_URL; a stored profile ignores it and defaults to Infisical Cloud.
 infisical_url="https://secrets.kubaszwajka.com"
 export INFISICAL_API_URL="${INFISICAL_API_URL:-$infisical_url}"
 if [ -n "${INFISICAL_TOKEN:-}" ] || [ -n "${INFISICAL_IDENTITY_ID:-}" ]; then
