@@ -6,7 +6,8 @@ pinned to `2.0.0-beta.87`. Bun is pinned in `mise.toml`.
 
 ```
 omarchy ──ssh──► hetzner-manager      Docker.Service pg-backup (1 replica)
-        └─ssh──► hetzner-worker-prod  Docker.Volume pg-backup-data (protected)
+        ├─ssh──► hetzner-worker-prod  Docker.Volume pg-backup-data (protected)
+        └─https► alchemy-state-store  Cloudflare Worker, Alchemy state (stage prod)
 
 pg-backup task on tier==prod ── dokploy-network (overlay, not managed here) ──► every Postgres
 ```
@@ -61,6 +62,8 @@ This source change does not release an image or change the running service.
    The node identity lives in `/data/tailscale` on the `pg-backup-data`
    volume, so later restarts and deploys need no key.
 3. **Infisical login** that points at the self-hosted instance (see below).
+4. **Cloudflare login** in the Alchemy profile, for the state store (see
+   [Credentials](#credentials)).
 
 ## Run
 
@@ -99,19 +102,53 @@ env auth it checks `INFISICAL_API_URL`. Otherwise it reads only `apiBaseUrl` fro
 `~/.alchemy/profiles/<ALCHEMY_PROFILE or default>/infisical.json`. If a
 future Alchemy changes that file's layout, the check fails closed.
 
-State lives outside the repo, in `~/.local/share/alchemy/state` (mode 0700) on
-the deploy machine. `localState()` takes no path in beta.87: it always uses
-`<cwd>/.alchemy/state` (`node_modules/alchemy/src/State/LocalState.ts`,
-`makeLocalState`). So `deploy.sh` makes `.alchemy/state` a symlink to that root,
-and refuses to run if `.alchemy/state` exists and is anything else. The root is
-shared with other stacks. Alchemy files state under `<stack>/<stage>/`, so every
-stack needs its own name. `.alchemy/` is gitignored. Always run through
-`deploy.sh`: a bare `bunx alchemy` on a fresh checkout writes state into the
-worktree.
-
 A changed secret plans as an update of `pg-backup`, not a no-op or replace.
 `Service.ts` `diff` compares the environment after unwrapping `Redacted`
 values. The environment is updated in place.
+
+## State
+
+Stage `prod` keeps its state in the Cloudflare state store
+`alchemy-state-store`, the Worker that 3in1 prod uses. Other stages keep local
+state in `.alchemy/state`, which Git ignores. Alchemy reads the store URL and
+token from `~/.alchemy/profiles/<profile>/state-stores/cloudflare.json`.
+Without that file, it logs in to the store with the profile's Cloudflare
+login.
+
+The store encrypts each state entry at rest with a key from the account's
+Secrets Store (`node_modules/@alchemy.run/cloudflare/src/StateStore/Store.ts`,
+`encryptValue`). Anyone with the store token can still read the secrets of
+this stack in plain text.
+
+The state moved from local files to Cloudflare under INFRA-449. The tool
+`alchemy/tools/copy-local-state-to-cloudflare.ts` in the infra repo copied the
+`pg-backup/prod` records and read them back.
+
+## Credentials
+
+By default, Alchemy uses the Cloudflare OAuth login in the profile. To use an
+API token instead, set both variables:
+
+```bash
+export CLOUDFLARE_API_TOKEN="$(secret get CLOUDFLARE_DEPLOY_API_TOKEN)"
+export CLOUDFLARE_ACCOUNT_ID=<account id>
+./deploy.sh plan
+```
+
+`deploy.sh` refuses a token without an account ID. Alchemy would otherwise
+fall back to the profile login without a word.
+
+## Roll back the state store
+
+1. Revert the INFRA-449 commit. `alchemy.run.ts` goes back to
+   `state: Alchemy.localState()`, and `deploy.sh` links `.alchemy/state` to
+   `~/.local/share/alchemy/state` again.
+2. The local `~/.local/share/alchemy/state/pg-backup/prod` stays unchanged. It
+   is current only until the first deploy on Cloudflare state. After that
+   deploy, copy the newer records back first.
+
+An encrypted archive of the local state is in
+`s3://niulucpgbackup/alchemy-state/pg-backup/2026-12-04/`.
 
 ## Known limits
 
@@ -137,10 +174,10 @@ values. The environment is updated in place.
   `Docker.Service` create takes it over without `--adopt`
   (`node_modules/@alchemy.run/docker/src/Service.ts`, the `existingByName`
   branch). No such service exists today.
-- **Secrets in plain text in state.** Local state stores `Redacted` values
-  unwrapped (`node_modules/alchemy/src/State/StateEncoding.ts`,
-  `encodeState`). `~/.local/share/alchemy/state` on the deploy machine holds
-  every secret of this stack.
+- **Secrets in plain text in the old local state.** Local state stores
+  `Redacted` values unwrapped (`node_modules/alchemy/src/State/StateEncoding.ts`,
+  `encodeState`). `~/.local/share/alchemy/state/pg-backup/prod` on the deploy
+  machine still holds every secret of this stack, as of the move to Cloudflare.
 - **No healthcheck.** The app listens only on the tailnet (tsnet), so a
   container healthcheck cannot reach `/healthz`.
 
@@ -149,6 +186,5 @@ values. The environment is updated in place.
 1. Read secrets from Swarm secrets: add `*_FILE` variants (for example
    `S3_SECRET_ACCESS_KEY_FILE`) to the app. Then mount Swarm secrets
    instead of `environment`, which removes the two secret exposures above.
-2. Use an encrypted remote state store instead of local state.
-3. Serve `/healthz` on `127.0.0.1` inside the container as well. Then add a
+2. Serve `/healthz` on `127.0.0.1` inside the container as well. Then add a
    Swarm healthcheck such as `wget -qO- http://127.0.0.1:<port>/healthz`.
